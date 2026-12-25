@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useRef, useEffect } from 'react';
-import { Upload, Eraser, Undo, Save, Trash2, Pencil, Circle, Square, Triangle, X, PaintBucket, Droplets } from 'lucide-react';
+import { Upload, Eraser, Undo, Save, Trash2, Pencil, Circle, Square, Triangle, X, PaintBucket, Droplets, Minus } from 'lucide-react';
 import { useT } from '@/lib/i18n/context';
 
 interface PareidoliaCanvasProps {
@@ -9,11 +9,13 @@ interface PareidoliaCanvasProps {
   initialImage?: string;
 }
 
-type Tool = 'brush' | 'eraser' | 'circle' | 'rect' | 'triangle' | 'fill';
+type Tool = 'brush' | 'eraser' | 'line' | 'circle' | 'rect' | 'triangle' | 'fill';
+
+type ShapeType = 'line' | 'circle' | 'rect' | 'triangle';
 
 interface ShapeObject {
   id: string;
-  type: 'circle' | 'rect' | 'triangle';
+  type: ShapeType;
   x: number;
   y: number;
   width: number;
@@ -23,7 +25,13 @@ interface ShapeObject {
   fill?: string;
 }
 
+interface HistorySnapshot {
+  brush: ImageData;
+  shapes: ShapeObject[];
+}
+
 const HANDLE_HIT = 10;
+const MAX_HISTORY = 30;
 
 export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCanvasProps) {
   const t = useT();
@@ -40,7 +48,7 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
 
   const PRESET_COLORS = ['#FF0000', '#FF6B00', '#FFD700', '#00FF00', '#00BFFF', '#6B4EFF', '#FF69B4', '#FFFFFF', '#888888', '#000000'];
 
-  const historyRef = useRef<ImageData[]>([]);
+  const historyRef = useRef<HistorySnapshot[]>([]);
   const shapesRef = useRef<ShapeObject[]>([]);
   const selectedIdRef = useRef<string | null>(null);
   const isDrawingRef = useRef(false);
@@ -71,15 +79,25 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
     };
   };
 
+  const handlesFor = (shape: ShapeObject) => {
+    const { x, y, width: w, height: h } = shape;
+    if (shape.type === 'line') {
+      return [
+        { id: 'start', x, y },
+        { id: 'end', x: x + w, y: y + h },
+      ];
+    }
+    return [
+      { id: 'tl', x, y },
+      { id: 'tr', x: x + w, y },
+      { id: 'bl', x, y: y + h },
+      { id: 'br', x: x + w, y: y + h },
+    ];
+  };
+
   const hitHandle = (mx: number, my: number, shape: ShapeObject) => {
     const hs = HANDLE_HIT;
-    const corners = [
-      { id: 'tl', x: shape.x, y: shape.y },
-      { id: 'tr', x: shape.x + shape.width, y: shape.y },
-      { id: 'bl', x: shape.x, y: shape.y + shape.height },
-      { id: 'br', x: shape.x + shape.width, y: shape.y + shape.height },
-    ];
-    for (const c of corners) {
+    for (const c of handlesFor(shape)) {
       if (Math.abs(mx - c.x) < hs && Math.abs(my - c.y) < hs) return c.id;
     }
     return null;
@@ -87,6 +105,15 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
 
   const hitShape = (mx: number, my: number, shape: ShapeObject) => {
     const { x, y, width: w, height: h } = shape;
+    if (shape.type === 'line') {
+      const x2 = x + w, y2 = y + h;
+      const dx = x2 - x, dy = y2 - y;
+      const lenSq = dx * dx + dy * dy;
+      const t = lenSq === 0 ? 0 : Math.max(0, Math.min(1, ((mx - x) * dx + (my - y) * dy) / lenSq));
+      const px = x + t * dx, py = y + t * dy;
+      const tolerance = Math.max(shape.lineWidth / 2 + 6, 10);
+      return (mx - px) ** 2 + (my - py) ** 2 <= tolerance * tolerance;
+    }
     if (shape.type === 'rect') {
       return mx >= Math.min(x, x + w) && mx <= Math.max(x, x + w) &&
              my >= Math.min(y, y + h) && my <= Math.max(y, y + h);
@@ -159,7 +186,12 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
     const doFill = s.fill && s.fill !== 'transparent';
 
     const drawPath = () => {
-      if (s.type === 'rect') {
+      if (s.type === 'line') {
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        ctx.lineTo(x + w, y + h);
+        ctx.stroke();
+      } else if (s.type === 'rect') {
         if (doFill) { ctx.fillStyle = s.fill!; ctx.fillRect(x, y, w, h); }
         ctx.strokeRect(x, y, w, h);
       } else if (s.type === 'circle') {
@@ -184,12 +216,7 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
   };
 
   const drawHandles = (ctx: CanvasRenderingContext2D, s: ShapeObject) => {
-    const corners = [
-      { x: s.x, y: s.y },
-      { x: s.x + s.width, y: s.y },
-      { x: s.x, y: s.y + s.height },
-      { x: s.x + s.width, y: s.y + s.height },
-    ];
+    const corners = handlesFor(s);
     ctx.fillStyle = '#ffffff';
     ctx.strokeStyle = '#6B4EFF';
     ctx.lineWidth = 2;
@@ -209,14 +236,46 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
     historyRef.current = [];
   };
 
-  const saveBrushState = () => {
-    if (!brushCanvasRef.current) return;
-    const ctx = brushCanvasRef.current.getContext('2d');
-    if (!ctx) return;
+  // Guarda un snapshot completo (trazos + figuras) para poder deshacer cualquier acción.
+  const saveHistory = () => {
+    const bc = brushCanvasRef.current;
+    if (!bc) return;
+    const ctx = bc.getContext('2d');
+    if (!ctx || bc.width === 0 || bc.height === 0) return;
     historyRef.current = [
-      ...historyRef.current,
-      ctx.getImageData(0, 0, brushCanvasRef.current.width, brushCanvasRef.current.height),
+      ...historyRef.current.slice(-(MAX_HISTORY - 1)),
+      {
+        brush: ctx.getImageData(0, 0, bc.width, bc.height),
+        shapes: shapesRef.current.map((s) => ({ ...s })),
+      },
     ];
+  };
+
+  // Fusiona las figuras vectoriales en la capa de trazos.
+  // Así el borrador, el pincel y el relleno actúan sobre UNA sola capa:
+  // se pueden borrar figuras enteras o a pedazos.
+  const commitShapesToBrush = () => {
+    const bc = brushCanvasRef.current;
+    if (!bc || shapesRef.current.length === 0) return;
+    const bctx = bc.getContext('2d');
+    if (!bctx) return;
+    saveHistory();
+    for (const s of shapesRef.current) {
+      drawShape(bctx, s);
+    }
+    shapesRef.current = [];
+    selectedIdRef.current = null;
+    setSelectedShapeId(null);
+    paintCanvas();
+    rerender();
+  };
+
+  const selectTool = (next: Tool) => {
+    // Al pasar a pincel, borrador o relleno, las figuras se integran al dibujo.
+    if (next === 'brush' || next === 'eraser' || next === 'fill') {
+      commitShapesToBrush();
+    }
+    setTool(next);
   };
 
   // --- Resize canvas to container ---
@@ -382,6 +441,42 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
     paintCanvas();
   };
 
+  // Construye una figura a partir del punto inicial y el actual.
+  // Las líneas conservan signo (pueden ir en cualquier dirección).
+  const makeShape = (
+    type: ShapeType,
+    sx: number,
+    sy: number,
+    px: number,
+    py: number,
+    id: string,
+    filled: boolean
+  ): ShapeObject => {
+    let x = Math.min(sx, px);
+    let y = Math.min(sy, py);
+    let w = Math.abs(px - sx);
+    let h = Math.abs(py - sy);
+
+    if (type === 'line') {
+      x = sx; y = sy; w = px - sx; h = py - sy;
+    } else if (type === 'circle') {
+      const r = Math.max(w, h);
+      x = sx - r;
+      y = sy - r;
+      w = r * 2;
+      h = r * 2;
+    }
+
+    return {
+      id,
+      type,
+      x, y, width: w, height: h,
+      color,
+      lineWidth: brushSize,
+      fill: filled && type !== 'line' ? color : undefined,
+    };
+  };
+
   // --- Event handlers ---
   const handlePointerDown = (e: React.MouseEvent | React.TouchEvent) => {
     e.preventDefault();
@@ -393,13 +488,13 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
     const bc = brushCanvasRef.current?.getContext('2d');
 
     if (tool === 'fill') {
-      saveBrushState();
+      saveHistory();
       floodFill(pos.x, pos.y, color);
       return;
     }
 
     if (tool === 'brush' || tool === 'eraser') {
-      saveBrushState();
+      saveHistory();
       isDrawingRef.current = true;
       if (bc) {
         bc.globalCompositeOperation = tool === 'eraser' ? 'destination-out' : 'source-over';
@@ -419,6 +514,7 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
       if (sel) {
         const handle = hitHandle(pos.x, pos.y, sel);
         if (handle) {
+          saveHistory();
           isResizingRef.current = true;
           resizeHandleRef.current = handle;
           resizeOrigRef.current = { ...sel };
@@ -473,14 +569,19 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
       const h = resizeHandleRef.current;
       let nx = orig.x, ny = orig.y, nw = orig.width, nh = orig.height;
 
-      if (h === 'tl') { nx = orig.x + dx; ny = orig.y + dy; nw = orig.width - dx; nh = orig.height - dy; }
-      else if (h === 'tr') { ny = orig.y + dy; nw = orig.width + dx; nh = orig.height - dy; }
-      else if (h === 'bl') { nx = orig.x + dx; nw = orig.width - dx; nh = orig.height + dy; }
-      else if (h === 'br') { nw = orig.width + dx; nh = orig.height + dy; }
+      if (orig.type === 'line') {
+        if (h === 'start') { nx = orig.x + dx; ny = orig.y + dy; nw = orig.width - dx; nh = orig.height - dy; }
+        else if (h === 'end') { nw = orig.width + dx; nh = orig.height + dy; }
+      } else {
+        if (h === 'tl') { nx = orig.x + dx; ny = orig.y + dy; nw = orig.width - dx; nh = orig.height - dy; }
+        else if (h === 'tr') { ny = orig.y + dy; nw = orig.width + dx; nh = orig.height - dy; }
+        else if (h === 'bl') { nx = orig.x + dx; nw = orig.width - dx; nh = orig.height + dy; }
+        else if (h === 'br') { nw = orig.width + dx; nh = orig.height + dy; }
 
-      // Normalize negative dimensions
-      if (nw < 0) { nw = -nw; nx -= nw; }
-      if (nh < 0) { nh = -nh; ny -= nh; }
+        // Normalize negative dimensions
+        if (nw < 0) { nw = -nw; nx -= nw; }
+        if (nh < 0) { nh = -nh; ny -= nh; }
+      }
 
       const idx = shapesRef.current.findIndex(s => s.id === orig.id);
       if (idx !== -1) {
@@ -494,26 +595,12 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
     if (isCreatingRef.current) {
       const sx = createStartRef.current.x;
       const sy = createStartRef.current.y;
-      let x = Math.min(sx, pos.x);
-      let y = Math.min(sy, pos.y);
-      let w = Math.abs(pos.x - sx);
-      let h = Math.abs(pos.y - sy);
-
-      if (tool === 'circle') {
-        const r = Math.max(w, h);
-        x = sx - r;
-        y = sy - r;
-        w = r * 2;
-        h = r * 2;
-      }
-
-      const preview: ShapeObject = {
-        id: '__preview__',
-        type: tool as ShapeObject['type'],
-        x, y, width: w, height: h,
-        color,
-        lineWidth: brushSize,
-      };
+      const preview = makeShape(
+        tool as ShapeType,
+        sx, sy, pos.x, pos.y,
+        '__preview__',
+        fillEnabled
+      );
       paintCanvas(preview);
       return;
     }
@@ -554,34 +641,23 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
       const pos = getPos(e);
       const sx = createStartRef.current.x;
       const sy = createStartRef.current.y;
-      let x = Math.min(sx, pos.x);
-      let y = Math.min(sy, pos.y);
-      let w = Math.abs(pos.x - sx);
-      let h = Math.abs(pos.y - sy);
+      const shape = makeShape(
+        tool as ShapeType,
+        sx, sy, pos.x, pos.y,
+        genId(),
+        fillEnabled
+      );
 
-      // Minimum size check
-      if (w < 5 && h < 5) {
+      // Minimum size / length check
+      const tooSmall = shape.type === 'line'
+        ? Math.hypot(shape.width, shape.height) < 5
+        : shape.width < 5 && shape.height < 5;
+      if (tooSmall) {
         paintCanvas();
         return;
       }
 
-      if (tool === 'circle') {
-        const r = Math.max(w, h);
-        x = sx - r;
-        y = sy - r;
-        w = r * 2;
-        h = r * 2;
-      }
-
-      const shape: ShapeObject = {
-        id: genId(),
-        type: tool as ShapeObject['type'],
-        x, y, width: w, height: h,
-        color,
-        lineWidth: brushSize,
-        fill: fillEnabled ? color : undefined,
-      };
-
+      saveHistory();
       shapesRef.current = [...shapesRef.current, shape];
       paintCanvas();
       rerender();
@@ -595,14 +671,19 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
     const prev = h.pop()!;
     const bc = brushCanvasRef.current?.getContext('2d');
     if (bc && brushCanvasRef.current) {
-      bc.putImageData(prev, 0, 0);
+      bc.putImageData(prev.brush, 0, 0);
+    }
+    shapesRef.current = prev.shapes;
+    if (selectedIdRef.current && !prev.shapes.some(s => s.id === selectedIdRef.current)) {
+      selectedIdRef.current = null;
+      setSelectedShapeId(null);
     }
     paintCanvas();
     rerender();
   };
 
   const clearCanvas = () => {
-    saveBrushState();
+    saveHistory();
     shapesRef.current = [];
     selectedIdRef.current = null;
     setSelectedShapeId(null);
@@ -616,6 +697,7 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
 
   const deleteSelected = () => {
     if (!selectedIdRef.current) return;
+    saveHistory();
     shapesRef.current = shapesRef.current.filter(s => s.id !== selectedIdRef.current);
     selectedIdRef.current = null;
     setSelectedShapeId(null);
@@ -669,6 +751,7 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
   const TOOLS: { id: Tool; icon: React.ReactNode }[] = [
     { id: 'brush', icon: <Pencil className="w-4 h-4 sm:w-5 sm:h-5" /> },
     { id: 'eraser', icon: <Eraser className="w-4 h-4 sm:w-5 sm:h-5" /> },
+    { id: 'line', icon: <Minus className="w-4 h-4 sm:w-5 sm:h-5 -rotate-45" /> },
     { id: 'fill', icon: <Droplets className="w-4 h-4 sm:w-5 sm:h-5" /> },
     { id: 'circle', icon: <Circle className="w-4 h-4 sm:w-5 sm:h-5" /> },
     { id: 'rect', icon: <Square className="w-4 h-4 sm:w-5 sm:h-5" /> },
@@ -697,7 +780,7 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
                 {TOOLS.map((t) => (
                   <button
                     key={t.id}
-                    onClick={() => setTool(t.id)}
+                    onClick={() => selectTool(t.id)}
                     className={`p-1.5 sm:p-2 rounded-lg transition-colors ${
                       tool === t.id ? 'bg-brand-primary text-white' : 'text-gray-400 hover:text-white'
                     }`}

@@ -1,7 +1,7 @@
 'use client';
 
 import { useState, useRef, useEffect } from 'react';
-import { Upload, Eraser, Undo, Save, Trash2, Pencil, Circle, Square, Triangle, X, PaintBucket, Droplets, Minus } from 'lucide-react';
+import { Upload, Eraser, Undo, Save, Trash2, Pencil, Circle, Square, Triangle, X, PaintBucket, Droplets, Minus, ZoomIn, ZoomOut, Hand, Maximize2 } from 'lucide-react';
 import { useT } from '@/lib/i18n/context';
 
 interface PareidoliaCanvasProps {
@@ -32,14 +32,27 @@ interface HistorySnapshot {
 
 const HANDLE_HIT = 10;
 const MAX_HISTORY = 30;
+const ZOOM_MIN = 0.5;
+const ZOOM_MAX = 4;
+const ZOOM_STEP = 0.25;
+const clampZoom = (z: number) =>
+  Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Math.round(z * 100) / 100));
 
 export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCanvasProps) {
   const t = useT();
   const [image, setImage] = useState<string | null>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
   const bgImageRef = useRef<HTMLImageElement | null>(null);
   const brushCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const [zoom, setZoom] = useState(1);
+  const [baseSize, setBaseSize] = useState({ w: 0, h: 0 });
+  const [panMode, setPanMode] = useState(false);
+  const isPanningRef = useRef(false);
+  const panStartRef = useRef({ x: 0, y: 0, left: 0, top: 0 });
+  const spacePressedRef = useRef(false);
 
   const [tool, setTool] = useState<Tool>('brush');
   const [color, setColor] = useState('#6B4EFF');
@@ -72,7 +85,8 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
     const canvas = canvasRef.current;
     if (!canvas) return { x: 0, y: 0 };
     const rect = canvas.getBoundingClientRect();
-    const pt = 'touches' in e ? e.touches[0] : e;
+    const pt = 'touches' in e ? (e.touches[0] ?? e.changedTouches[0]) : e;
+    if (!pt) return { x: 0, y: 0 };
     return {
       x: (pt.clientX - rect.left) * (canvas.width / rect.width),
       y: (pt.clientY - rect.top) * (canvas.height / rect.height),
@@ -278,16 +292,25 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
     setTool(next);
   };
 
-  // --- Resize canvas to container ---
+  // --- Resize canvas al tamaño disponible (100% = tamaño normal) ---
   const resizeCanvas = () => {
-    const container = containerRef.current;
+    const vp = viewportRef.current;
     const canvas = canvasRef.current;
-    if (!container || !canvas) return;
-    const w = container.clientWidth;
-    const h = container.clientHeight;
-    if (w === 0 || h === 0) return;
+    const img = bgImageRef.current;
+    if (!vp || !canvas || !img || !img.naturalWidth) return;
 
-    // Check if size actually changed
+    // Se mide el contenedor exterior para que las barras de scroll del zoom
+    // no alteren el tamaño base del lienzo.
+    const availW = Math.max(1, (vp.parentElement?.clientWidth || vp.clientWidth) - 32);
+    const maxH = Math.max(1, Math.round(window.innerHeight * 0.6));
+    const ratio = img.naturalWidth / img.naturalHeight;
+    let w = availW;
+    let h = Math.round(w / ratio);
+    if (h > maxH) {
+      h = maxH;
+      w = Math.round(h * ratio);
+    }
+    if (w < 1 || h < 1) return;
     if (canvas.width === w && canvas.height === h) return;
 
     // Save brush contents
@@ -309,6 +332,7 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
       bctx.putImageData(brushData, 0, 0);
     }
 
+    setBaseSize((prev) => (prev.w === w && prev.h === h ? prev : { w, h }));
     paintCanvas();
   };
 
@@ -319,31 +343,7 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
     img.crossOrigin = 'anonymous';
     img.onload = () => {
       bgImageRef.current = img;
-      // Wait for container to be laid out
-      requestAnimationFrame(() => {
-        const container = containerRef.current;
-        const canvas = canvasRef.current;
-        if (!container || !canvas) return;
-        const w = container.clientWidth;
-        const h = container.clientHeight;
-        if (w === 0 || h === 0) {
-          // Try again after layout
-          setTimeout(() => {
-            if (!container || !canvas) return;
-            const w2 = container.clientWidth;
-            const h2 = container.clientHeight;
-            canvas.width = w2;
-            canvas.height = h2;
-            initBrushCanvas(w2, h2);
-            paintCanvas();
-          }, 100);
-          return;
-        }
-        canvas.width = w;
-        canvas.height = h;
-        initBrushCanvas(w, h);
-        paintCanvas();
-      });
+      requestAnimationFrame(() => resizeCanvas());
     };
     img.src = src;
   };
@@ -355,7 +355,7 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
 
   useEffect(() => {
     const ro = new ResizeObserver(() => resizeCanvas());
-    if (containerRef.current) ro.observe(containerRef.current);
+    if (viewportRef.current) ro.observe(viewportRef.current);
     window.addEventListener('resize', resizeCanvas);
     return () => {
       ro.disconnect();
@@ -363,6 +363,27 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Ctrl + rueda para ampliar/acercar sin cambiar de herramienta
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      setZoom((z) => clampZoom(z + (e.deltaY < 0 ? ZOOM_STEP : -ZOOM_STEP)));
+    };
+    vp.addEventListener('wheel', onWheel, { passive: false });
+    return () => vp.removeEventListener('wheel', onWheel);
+  }, [image]);
+
+  // Mantener el centro visible al ampliar
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp || zoom <= 1) return;
+    vp.scrollLeft = (vp.scrollWidth - vp.clientWidth) / 2;
+    vp.scrollTop = (vp.scrollHeight - vp.clientHeight) / 2;
+  }, [zoom, image]);
 
   // --- Flood fill ---
   const floodFill = (startX: number, startY: number, fillColor: string) => {
@@ -480,6 +501,19 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
   // --- Event handlers ---
   const handlePointerDown = (e: React.MouseEvent | React.TouchEvent) => {
     e.preventDefault();
+    const vp = viewportRef.current;
+    const middleButton = 'button' in e && e.button === 1;
+    if (vp && (panMode || spacePressedRef.current || middleButton)) {
+      isPanningRef.current = true;
+      const pt = 'touches' in e ? e.touches[0] : e;
+      panStartRef.current = {
+        x: pt.clientX,
+        y: pt.clientY,
+        left: vp.scrollLeft,
+        top: vp.scrollTop,
+      };
+      return;
+    }
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -546,6 +580,13 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
 
   const handlePointerMove = (e: React.MouseEvent | React.TouchEvent) => {
     e.preventDefault();
+    const vp = viewportRef.current;
+    if (isPanningRef.current && vp) {
+      const pt = 'touches' in e ? e.touches[0] : e;
+      vp.scrollLeft = panStartRef.current.left - (pt.clientX - panStartRef.current.x);
+      vp.scrollTop = panStartRef.current.top - (pt.clientY - panStartRef.current.y);
+      return;
+    }
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -618,6 +659,10 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
 
   const handlePointerUp = (e: React.MouseEvent | React.TouchEvent) => {
     e.preventDefault();
+    if (isPanningRef.current) {
+      isPanningRef.current = false;
+      return;
+    }
     const canvas = canvasRef.current;
     if (!canvas) return;
 
@@ -706,7 +751,12 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
   };
 
   useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA');
+      if (!typing && e.code === 'Space') {
+        spacePressedRef.current = true;
+      }
       if (e.key === 'Delete' || e.key === 'Backspace') {
         if (selectedIdRef.current) {
           e.preventDefault();
@@ -714,8 +764,15 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
         }
       }
     };
-    window.addEventListener('keydown', handler);
-    return () => window.removeEventListener('keydown', handler);
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space') spacePressedRef.current = false;
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -842,24 +899,122 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
             </div>
           </div>
 
-          {/* Canvas area */}
-          <div className="w-full flex justify-center bg-black/20 rounded-2xl p-4 border border-dark-glass-border overflow-hidden">
-            <div ref={containerRef} className="relative touch-none" style={{ maxHeight: '60vh' }}>
-              {/* invisible img to maintain aspect ratio and constraints */}
-              <img src={image} alt="" className="max-w-full max-h-[60vh] block rounded-lg opacity-0" />
-              <canvas
-                ref={canvasRef}
-                onMouseDown={handlePointerDown}
-                onMouseMove={handlePointerMove}
-                onMouseUp={handlePointerUp}
-                onMouseLeave={handlePointerUp}
-                onTouchStart={handlePointerDown}
-                onTouchMove={handlePointerMove}
-                onTouchEnd={handlePointerUp}
-                onTouchCancel={handlePointerUp}
-                className="absolute inset-0 w-full h-full cursor-crosshair rounded-lg"
-                style={{ touchAction: 'none' }}
-              />
+          {/* Zoom controls */}
+          <div className="glass-panel px-3 sm:px-4 py-2 rounded-xl flex flex-wrap items-center justify-center gap-2 sm:gap-4">
+            <div className="flex items-center gap-1">
+              <button
+                onClick={() => setZoom((z) => clampZoom(z - ZOOM_STEP))}
+                disabled={zoom <= ZOOM_MIN}
+                className="p-1.5 rounded-lg text-gray-300 hover:text-white hover:bg-white/10 disabled:opacity-40 disabled:cursor-not-allowed"
+                title={t('canvas.zoomOut')}
+              >
+                <ZoomOut className="w-4 h-4 sm:w-5 sm:h-5" />
+              </button>
+              <span
+                className={`min-w-[54px] text-center text-xs sm:text-sm font-bold tabular-nums px-2 py-0.5 rounded-md border ${
+                  zoom > 1
+                    ? 'bg-brand-primary/20 text-brand-accent border-brand-primary/40'
+                    : zoom < 1
+                    ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                    : 'bg-white/5 text-gray-200 border-dark-glass-border'
+                }`}
+              >
+                {Math.round(zoom * 100)}%
+              </span>
+              <button
+                onClick={() => setZoom((z) => clampZoom(z + ZOOM_STEP))}
+                disabled={zoom >= ZOOM_MAX}
+                className="p-1.5 rounded-lg text-gray-300 hover:text-white hover:bg-white/10 disabled:opacity-40 disabled:cursor-not-allowed"
+                title={t('canvas.zoomIn')}
+              >
+                <ZoomIn className="w-4 h-4 sm:w-5 sm:h-5" />
+              </button>
+            </div>
+
+            <input
+              type="range"
+              min={ZOOM_MIN * 100}
+              max={ZOOM_MAX * 100}
+              step={ZOOM_STEP * 100}
+              value={Math.round(zoom * 100)}
+              onChange={(e) => setZoom(clampZoom(Number(e.target.value) / 100))}
+              className="w-28 sm:w-48 accent-brand-secondary"
+              aria-label={t('canvas.zoom')}
+            />
+
+            <button
+              onClick={() => setZoom(1)}
+              disabled={zoom === 1}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] sm:text-xs text-gray-300 hover:text-white hover:bg-white/10 border border-dark-glass-border disabled:opacity-40 disabled:cursor-not-allowed"
+              title={t('canvas.zoomReset')}
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+              <span>{t('canvas.zoomReset')}</span>
+            </button>
+
+            {zoom > 1 && (
+              <>
+                <span className="text-[10px] sm:text-xs text-brand-accent font-semibold">
+                  {t('canvas.zoomed')}
+                </span>
+                <button
+                  onClick={() => setPanMode((p) => !p)}
+                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] sm:text-xs transition-colors ${
+                    panMode
+                      ? 'bg-brand-primary text-white'
+                      : 'text-gray-300 hover:text-white hover:bg-white/10 border border-dark-glass-border'
+                  }`}
+                  title={t('canvas.pan')}
+                >
+                  <Hand className="w-3.5 h-3.5" />
+                  <span>{t('canvas.pan')}</span>
+                </button>
+              </>
+            )}
+          </div>
+
+          {/* Canvas area (con scroll al ampliar) */}
+          <div className="w-full bg-black/20 rounded-2xl p-3 sm:p-4 border border-dark-glass-border">
+            <div
+              ref={viewportRef}
+              className={`w-full max-h-[60vh] overflow-auto rounded-lg ${panMode ? 'cursor-grab' : ''}`}
+            >
+              <div
+                style={{
+                  width: (baseSize.w || 0) * zoom || undefined,
+                  height: (baseSize.h || 0) * zoom || undefined,
+                  position: 'relative',
+                  margin: 'auto',
+                  flexShrink: 0,
+                }}
+              >
+                <div
+                  ref={containerRef}
+                  className="relative touch-none"
+                  style={{
+                    width: baseSize.w || undefined,
+                    height: baseSize.h || undefined,
+                    transform: `scale(${zoom})`,
+                    transformOrigin: 'top left',
+                  }}
+                >
+                  {/* invisible img to maintain aspect ratio and constraints */}
+                  <img src={image} alt="" className="max-w-full max-h-[60vh] block rounded-lg opacity-0" />
+                  <canvas
+                    ref={canvasRef}
+                    onMouseDown={handlePointerDown}
+                    onMouseMove={handlePointerMove}
+                    onMouseUp={handlePointerUp}
+                    onMouseLeave={handlePointerUp}
+                    onTouchStart={handlePointerDown}
+                    onTouchMove={handlePointerMove}
+                    onTouchEnd={handlePointerUp}
+                    onTouchCancel={handlePointerUp}
+                    className={`absolute inset-0 w-full h-full rounded-lg ${panMode ? 'cursor-grab' : 'cursor-crosshair'}`}
+                    style={{ touchAction: 'none' }}
+                  />
+                </div>
+              </div>
             </div>
           </div>
 

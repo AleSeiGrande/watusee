@@ -756,6 +756,7 @@ export default function PareidoliaCanvas({ onSave, initialImage }: PareidoliaCan
       const typing = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA');
       if (!typing && e.code === 'Space') {
         spacePressedRef.current = true;
+        e.preventDefault();
       }
       if (e.key === 'Delete' || e.key === 'Backspace') {
         if (selectedIdRef.current) {
